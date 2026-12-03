@@ -1,0 +1,517 @@
+import os
+import sqlite3
+from datetime import datetime, date, time
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
+
+ROOT = Path(__file__).parent
+ASSETS = ROOT / "assets"
+DB = os.environ.get("DB_PATH", str(ROOT / "evoting.db"))
+
+# Brand colors
+BURGUNDY = "#7A1624"
+GOLD = "#F4BA41"
+ROSE = "#B84A58"
+WHITE = "#FFFFFF"
+PALE = "#F2DCE0"
+DARK = "#380A11"
+
+st.set_page_config(page_title="AjakMain — Vote Campus", page_icon="🗳️", layout="wide", initial_sidebar_state="collapsed")
+
+def db():
+    c = sqlite3.connect(DB, isolation_level=None, check_same_thread=False)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA foreign_keys=ON")
+    return c
+
+def query(sql, args=()):
+    c = db()
+    try:
+        return [dict(r) for r in c.execute(sql, args).fetchall()]
+    finally:
+        c.close()
+
+def execute(sql, args=()):
+    c = db()
+    try:
+        c.execute(sql, args)
+    finally:
+        c.close()
+
+def init_db():
+    c = db()
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS setting(k TEXT PRIMARY KEY, v TEXT);
+    CREATE TABLE IF NOT EXISTS candidate(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, no INTEGER, name TEXT, university TEXT,
+      photo TEXT, vision TEXT, solution TEXT
+    );
+    CREATE TABLE IF NOT EXISTS product(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, price INTEGER, ballots INTEGER, kind TEXT
+    );
+    CREATE TABLE IF NOT EXISTS trx(
+      id TEXT PRIMARY KEY, user TEXT, product_id INTEGER, item TEXT, qty INTEGER,
+      amount INTEGER, status TEXT, created_at TEXT, paid_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS ballot(
+      id TEXT PRIMARY KEY, trx_id TEXT NOT NULL REFERENCES trx(id), user TEXT,
+      used INTEGER DEFAULT 0, cand_id INTEGER, used_at TEXT
+    );
+    """)
+    # Upgrade an older database made from the supplied starter code.
+    cols = [r[1] for r in c.execute("PRAGMA table_info(candidate)").fetchall()]
+    if "university" not in cols:
+        c.execute("ALTER TABLE candidate ADD COLUMN university TEXT DEFAULT ''")
+    if "solution" not in cols:
+        c.execute("ALTER TABLE candidate ADD COLUMN solution TEXT DEFAULT ''")
+    if not c.execute("SELECT 1 FROM setting LIMIT 1").fetchone():
+        defaults = [
+            ("title", "Vote Campus 2026"),
+            ("subtitle", "Satu suara untuk ide kampus yang lebih baik."),
+            ("start", "2026-12-01T00:00"),
+            ("end", "2026-12-31T23:59"),
+            ("open", "1"),
+        ]
+        c.executemany("INSERT INTO setting VALUES(?,?)", defaults)
+    if not c.execute("SELECT 1 FROM candidate LIMIT 1").fetchone():
+        people = [
+            (1, "Bintang Mahendra Kusuma", "Universitas Negeri Surabaya", "Bintang_unesa.jpeg",
+             "Membangun ruang kolaborasi mahasiswa lintas universitas yang inklusif, aktif, dan berdampak.",
+             "Mengadakan agenda kolaborasi rutin antarkampus, memperluas ruang aspirasi digital, dan menghubungkan komunitas mahasiswa dengan mitra industri."),
+            (2, "Lisa Maharani Wijaya", "Universitas Brawijaya", "Lisa_ub.jpeg",
+             "Mendorong mahasiswa berdaya saing melalui kolaborasi, kreativitas, dan pengembangan kapasitas.",
+             "Membuat program mentoring lintas kampus, wadah pengembangan minat-bakat, serta publikasi peluang kompetisi dan beasiswa."),
+            (3, "Aulia Nur Azizah", "Universitas Airlangga", "Aulia_unair.jpeg",
+             "Mewujudkan lingkungan mahasiswa yang sehat, suportif, dan terbuka terhadap keberagaman ide.",
+             "Mengembangkan gerakan well-being mahasiswa, forum diskusi aspirasi, dan kegiatan sosial berbasis kebutuhan sekitar."),
+            (4, "Juno Bagaskara Putra", "Institut Teknologi Sepuluh Nopember (ITS)", "Juno_its.jpeg",
+             "Menghadirkan solusi inovatif berbasis teknologi untuk menjawab tantangan mahasiswa masa kini.",
+             "Membangun platform informasi kegiatan terpadu, program inovasi mahasiswa, dan kolaborasi proyek teknologi lintas universitas."),
+        ]
+        c.executemany("INSERT INTO candidate(no,name,university,photo,vision,solution) VALUES(?,?,?,?,?,?)", people)
+    if not c.execute("SELECT 1 FROM product LIMIT 1").fetchone():
+        products = [
+            ("Tiket Event AjakMain", 50000, 2, "produk"),
+            ("Paket Merchandise", 120000, 5, "produk"),
+            ("Ballot 1 Suara", 5000, 1, "ballot"),
+            ("Ballot 10 Suara", 45000, 10, "ballot"),
+        ]
+        c.executemany("INSERT INTO product(name,price,ballots,kind) VALUES(?,?,?,?)", products)
+    c.close()
+
+def settings():
+    return {r["k"]: r["v"] for r in query("SELECT k,v FROM setting")}
+
+def voting_status():
+    s = settings()
+    if s.get("open") != "1":
+        return "Ditutup"
+    now = datetime.now()
+    if now < datetime.fromisoformat(s["start"]):
+        return "Belum dibuka"
+    if now > datetime.fromisoformat(s["end"]):
+        return "Berakhir"
+    return "Berlangsung"
+
+def rupiah(n):
+    return "Rp" + f"{int(n):,}".replace(",", ".")
+
+def ballots_left(email):
+    rows = query("SELECT COUNT(*) AS n FROM ballot WHERE user=? AND used=0", (email,))
+    return rows[0]["n"] if rows else 0
+
+def make_order(email, product_id, qty):
+    p = query("SELECT * FROM product WHERE id=?", (product_id,))[0]
+    trx_id = "AM-" + datetime.now().strftime("%y%m%d%H%M%S%f")
+    execute(
+        "INSERT INTO trx VALUES(?,?,?,?,?,?,?,?,NULL)",
+        (trx_id, email, p["id"], p["name"], qty, p["price"] * qty, "pending",
+         datetime.now().isoformat(timespec="seconds"))
+    )
+    return trx_id
+
+def approve_payment(trx_id):
+    c = db()
+    try:
+        c.execute("BEGIN IMMEDIATE")
+        trx = c.execute("SELECT * FROM trx WHERE id=?", (trx_id,)).fetchone()
+        if not trx or trx["status"] != "pending":
+            c.execute("ROLLBACK")
+            return 0
+        p = c.execute("SELECT ballots FROM product WHERE id=?", (trx["product_id"],)).fetchone()
+        count = int(p["ballots"]) * int(trx["qty"])
+        c.execute("UPDATE trx SET status='paid', paid_at=? WHERE id=?",
+                  (datetime.now().isoformat(timespec="seconds"), trx_id))
+        c.executemany(
+            "INSERT INTO ballot(id,trx_id,user) VALUES(?,?,?)",
+            [(f"{trx_id}-V{i}", trx_id, trx["user"]) for i in range(1, count + 1)]
+        )
+        c.execute("COMMIT")
+        return count
+    except Exception:
+        c.execute("ROLLBACK")
+        raise
+    finally:
+        c.close()
+
+def submit_vote(email, candidate_id, count):
+    if voting_status() != "Berlangsung":
+        return False, "Periode voting sedang tidak berlangsung."
+    c = db()
+    try:
+        c.execute("BEGIN IMMEDIATE")
+        ids = [r[0] for r in c.execute(
+            "SELECT id FROM ballot WHERE user=? AND used=0 ORDER BY id LIMIT ?",
+            (email, int(count))
+        )]
+        if count < 1 or len(ids) < count:
+            c.execute("ROLLBACK")
+            return False, f"Hak suara tidak cukup. Sisa hak suara: {len(ids)}."
+        now = datetime.now().isoformat(timespec="seconds")
+        c.executemany("UPDATE ballot SET used=1,cand_id=?,used_at=? WHERE id=? AND used=0",
+                      [(candidate_id, now, ballot_id) for ballot_id in ids])
+        c.execute("COMMIT")
+        return True, f"{count} suara berhasil dicatat. Terima kasih sudah berpartisipasi!"
+    finally:
+        c.close()
+
+def image_for(filename, fallback_label):
+    path = ASSETS / filename
+    if path.exists():
+        st.image(str(path), use_container_width=True)
+    else:
+        st.markdown(
+            f'<div class="photo-placeholder"><span>✦</span><small>{fallback_label}</small></div>',
+            unsafe_allow_html=True
+        )
+
+def inject_css():
+    st.markdown(f"""
+    <style>
+    @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&family=Manrope:wght@500;600;700;800&display=swap');
+    :root{{--bg-primary:{BURGUNDY};--accent-button:{GOLD};--accent-layer:{ROSE};--text-white:{WHITE};--text-muted:{PALE};--text-dark:{DARK};}}
+    html,body,[class*="css"]{{font-family:'DM Sans',sans-serif;}}
+    .stApp{{background:#fff9f7;color:{DARK};}}
+    .block-container{{max-width:1160px;padding-top:1.2rem;padding-bottom:3rem;}}
+    #MainMenu,footer{{visibility:hidden;}}
+    header[data-testid="stHeader"]{{background:transparent;}}
+    h1,h2,h3{{font-family:'Manrope',sans-serif;color:{DARK};letter-spacing:-.035em;}}
+    .topnav{{display:flex;align-items:center;justify-content:space-between;padding:8px 2px 20px;}}
+    .brand{{font-family:'Manrope';font-weight:900;font-size:1.25rem;color:{BURGUNDY};letter-spacing:-.05em;}}
+    .brand span{{color:{ROSE};}}
+    .hero{{background:linear-gradient(118deg,{BURGUNDY},#982638 62%,{ROSE});border-radius:26px;padding:36px 38px;color:white;position:relative;overflow:hidden;box-shadow:0 18px 42px #380a111b;}}
+    .hero:after{{content:'✦';position:absolute;right:38px;top:-45px;font-size:190px;color:#ffffff12;}}
+    .hero h1{{color:white;font-size:clamp(2rem,4vw,3.15rem);line-height:1.08;margin:9px 0 12px;max-width:720px;}}
+    .hero p{{color:#f6e5e8;max-width:650px;font-size:1rem;}}
+    .eyebrow{{font-size:.72rem;letter-spacing:.16em;text-transform:uppercase;font-weight:800;color:{GOLD};}}
+    .soft-pill{{display:inline-block;background:#f4ba4126;color:{GOLD};border:1px solid #f4ba4150;padding:6px 12px;border-radius:30px;font-size:.75rem;font-weight:800;}}
+    .section-label{{color:{ROSE};font-size:.72rem;font-weight:800;text-transform:uppercase;letter-spacing:.15em;}}
+    .candidate-card,.info-card,.stat-card{{background:white;border:1px solid #efdadd;border-radius:20px;box-shadow:0 8px 24px #380a1109;}}
+    .candidate-card{{padding:14px;height:100%;}}
+    .candidate-card h3{{font-size:1.12rem;margin:10px 0 3px;}}
+    .candidate-card p{{color:#80565d;font-size:.88rem;}}
+    .photo-placeholder{{height:220px;border-radius:15px;background:linear-gradient(145deg,#f6dfe3,#d98b96);display:flex;flex-direction:column;align-items:center;justify-content:center;color:{BURGUNDY};}}
+    .photo-placeholder span{{font-size:3rem;}}
+    .photo-placeholder small{{font-weight:700;}}
+    .candidate-photo img{{border-radius:15px;object-fit:cover;}}
+    .info-card{{padding:20px 22px;height:100%;}}
+    .stat-card{{padding:18px 20px;}}
+    .stat-label{{font-size:.78rem;color:#8a6268;font-weight:700;}}
+    .stat-value{{font-size:1.7rem;color:{BURGUNDY};font-family:'Manrope';font-weight:900;}}
+    .login-panel{{background:linear-gradient(145deg,{BURGUNDY},{ROSE});border-radius:24px;padding:28px;color:white;min-height:370px;}}
+    .login-panel h2{{color:white;}}
+    .login-panel p{{color:#f8e9eb;}}
+    div.stButton>button{{border-radius:999px;border:0;background:{GOLD};color:{DARK};font-weight:800;padding:.62rem 1.2rem;min-height:2.7rem;}}
+    div.stButton>button:hover{{background:#ffd16a;color:{DARK};border:0;}}
+    div.stButton>button[kind="secondary"]{{background:white;border:1px solid #e7cbd0;color:{BURGUNDY};}}
+    div[data-testid="stTextInput"] input,div[data-testid="stNumberInput"] input{{border-radius:12px;}}
+    div[data-testid="stTabs"] button{{font-weight:700;}}
+    .note{{background:#fff1d4;border:1px solid #f3d58d;border-radius:14px;padding:13px 16px;color:#6d4b0b;font-size:.88rem;}}
+    .footer{{text-align:center;color:#9a747a;font-size:.8rem;padding-top:30px;}}
+    </style>
+    """, unsafe_allow_html=True)
+
+init_db()
+inject_css()
+S = settings()
+
+if "page" not in st.session_state:
+    st.session_state.page = "home"
+if "logged_user" not in st.session_state:
+    st.session_state.logged_user = ""
+if "admin" not in st.session_state:
+    st.session_state.admin = False
+
+def go(page):
+    st.session_state.page = page
+    st.rerun()
+
+def nav():
+    a, b = st.columns([3, 2])
+    with a:
+        st.markdown('<div class="brand">ajakmain<span>.</span> <small style="font-size:.68rem;color:#9c6971;font-weight:700">VOTE CAMPUS</small></div>', unsafe_allow_html=True)
+    with b:
+        x1, x2, x3 = st.columns(3)
+        with x1:
+            if st.button("Beranda", use_container_width=True):
+                go("home")
+        with x2:
+            if st.button("Hasil", use_container_width=True):
+                go("results")
+        with x3:
+            label = "Akun" if st.session_state.logged_user else "Login"
+            if st.button(label, type="primary", use_container_width=True):
+                go("dashboard" if st.session_state.logged_user else "login")
+
+def hero():
+    st.markdown(f"""
+    <div class="hero">
+      <span class="eyebrow">AJAKMAIN PRESENTS · STUDENT VOICE</span>
+      <div style="margin-top:13px"><span class="soft-pill">🗳️ {voting_status()}</span></div>
+      <h1>Suaramu, langkah awal perubahan kampus.</h1>
+      <p>Kenali para perwakilan universitas, pelajari gagasan mereka, dan dukung solusi yang menurutmu paling berdampak untuk komunitas mahasiswa.</p>
+    </div>""", unsafe_allow_html=True)
+
+def candidate_grid(show_vote_button=False):
+    candidates = query("SELECT * FROM candidate ORDER BY no")
+    cols = st.columns(4)
+    for i, c in enumerate(candidates):
+        with cols[i]:
+            with st.container():
+                st.markdown('<div class="candidate-card">', unsafe_allow_html=True)
+                image_for(c["photo"], c["university"])
+                st.markdown(f'<div class="section-label">KANDIDAT {c["no"]:02d}</div><h3>{c["name"]}</h3><p>🎓 {c["university"]}</p>', unsafe_allow_html=True)
+                st.markdown('</div>', unsafe_allow_html=True)
+                if st.button("Lihat profil", key=f"profile_{c['id']}", use_container_width=True):
+                    st.session_state.selected_candidate = c["id"]
+                    go("profile")
+
+def home_page():
+    nav()
+    hero()
+    st.write("")
+    left, right = st.columns([1.5, 1])
+    with left:
+        st.markdown('<div class="section-label">PEMILIHAN PILIHANMU</div>', unsafe_allow_html=True)
+        st.subheader("Vote Campus 2026")
+        st.write("Empat perwakilan universitas membawa visi, misi, dan solusi berbeda. Yuk, kenali gagasannya sebelum menentukan pilihan.")
+    with right:
+        st.markdown(f'<div class="stat-card"><div class="stat-label">PERIODE VOTING</div><div style="font-weight:800;color:{BURGUNDY}">{datetime.fromisoformat(S["start"]).strftime("%d %b %Y")} — {datetime.fromisoformat(S["end"]).strftime("%d %b %Y")}</div><div class="stat-label" style="margin-top:8px">Satu ballot = satu suara</div></div>', unsafe_allow_html=True)
+    st.write("")
+    st.markdown('<div class="section-label">KENALI PERWAKILAN KAMPUS</div>', unsafe_allow_html=True)
+    st.subheader("Siapa yang akan membawa perubahan?")
+    candidate_grid()
+    st.write("")
+    a, b = st.columns([3, 1])
+    with a:
+        st.markdown("**Punya hak suara?** Login untuk melihat ballot yang tersedia dan mulai memilih.")
+    with b:
+        if st.button("Login untuk voting →", type="primary", use_container_width=True):
+            go("login")
+    st.markdown('<div class="footer">AjakMain · Ruang kolaborasi dan aspirasi mahasiswa</div>', unsafe_allow_html=True)
+
+def login_page():
+    nav()
+    st.write("")
+    l, r = st.columns([1.05, 1], gap="large")
+    with l:
+        student = ASSETS / "student.jpg"
+        if student.exists():
+            st.image(str(student), use_container_width=True)
+        else:
+            st.markdown(f"""
+            <div class="login-panel" style="display:flex;flex-direction:column;justify-content:space-between">
+              <div><span class="eyebrow">YOUR VOICE MATTERS</span><h2 style="font-size:2.2rem;margin-top:16px">Banyak kampus,<br>banyak cerita.</h2>
+              <p>Satukan ide dan aspirasi mahasiswa dalam satu ruang pemilihan.</p></div>
+              <div style="font-size:5rem;text-align:right;opacity:.8">🎓 ✦</div>
+            </div>""", unsafe_allow_html=True)
+    with r:
+        st.markdown('<div class="section-label">SELAMAT DATANG KEMBALI</div>', unsafe_allow_html=True)
+        st.title("Login pemilih")
+        st.write("Masuk menggunakan email akun AjakMain untuk mengakses hak suara.")
+        email = st.text_input("Email akun AjakMain", placeholder="nama@email.com")
+        st.caption("Mode prototipe: login demo menggunakan email. Integrasi autentikasi AjakMain diperlukan untuk penggunaan resmi.")
+        if st.button("Masuk dan lanjutkan", type="primary", use_container_width=True):
+            if "@" not in email or "." not in email.split("@")[-1]:
+                st.error("Masukkan alamat email yang valid.")
+            else:
+                st.session_state.logged_user = email.strip().lower()
+                go("dashboard")
+        st.write("")
+        if st.button("← Kembali ke halaman voting"):
+            go("home")
+
+def dashboard_page():
+    nav()
+    email = st.session_state.logged_user
+    if not email:
+        go("login")
+    st.markdown('<div class="section-label">VOTER DASHBOARD</div>', unsafe_allow_html=True)
+    st.title("Halo, pemilih! 👋")
+    st.write(email)
+    total = ballots_left(email)
+    used = query("SELECT COUNT(*) n FROM ballot WHERE user=? AND used=1", (email,))[0]["n"]
+    purchased = query("SELECT COUNT(*) n FROM ballot WHERE user=?", (email,))[0]["n"]
+    a,b,c = st.columns(3)
+    for col, label, val in [(a,"Hak suara tersedia",total),(b,"Suara digunakan",used),(c,"Total ballot diperoleh",purchased)]:
+        with col:
+            st.markdown(f'<div class="stat-card"><div class="stat-label">{label.upper()}</div><div class="stat-value">{val}</div></div>', unsafe_allow_html=True)
+    st.write("")
+    if voting_status() == "Berlangsung":
+        st.success("Voting sedang berlangsung. Pilih perwakilan kampus yang paling sesuai dengan aspirasi kamu.")
+    else:
+        st.warning(f"Status voting: {voting_status()}.")
+    t1,t2,t3 = st.tabs(["🗳️ Mulai voting","🎟️ Beli ballot","📋 Aktivitas saya"])
+    with t1:
+        st.subheader("Pilih perwakilan kampus")
+        if total == 0:
+            st.info("Kamu belum memiliki ballot. Dapatkan hak suara melalui pembelian produk atau ballot.")
+        candidates = query("SELECT * FROM candidate ORDER BY no")
+        for cand in candidates:
+            with st.container(border=True):
+                col1,col2,col3 = st.columns([1,3,1])
+                with col1:
+                    p = ASSETS / cand["photo"]
+                    if p.exists(): st.image(str(p), use_container_width=True)
+                    else: st.markdown("🎓")
+                with col2:
+                    st.markdown(f"**{cand['name']}**")
+                    st.caption(cand["university"])
+                    st.write(cand["vision"])
+                with col3:
+                    count = st.number_input("Jumlah suara", min_value=1, max_value=max(1,total), value=1, key=f"votes_{cand['id']}")
+                    if st.button("Vote kandidat", key=f"vote_{cand['id']}", disabled=(total < 1 or voting_status() != "Berlangsung")):
+                        ok,msg = submit_vote(email,cand["id"],int(count))
+                        (st.success if ok else st.error)(msg)
+                        if ok: st.rerun()
+    with t2:
+        st.subheader("Dapatkan hak suara")
+        st.markdown('<div class="note">Setiap produk/ballot memberikan hak suara sesuai jumlah yang ditentukan. Pada prototipe ini pembayaran masih berupa simulasi, bukan transaksi sungguhan.</div>', unsafe_allow_html=True)
+        products = query("SELECT * FROM product ORDER BY id")
+        cols = st.columns(2)
+        for i,p in enumerate(products):
+            with cols[i%2]:
+                with st.container(border=True):
+                    st.markdown(f"**{p['name']}**")
+                    st.caption("PRODUK" if p["kind"]=="produk" else "BALLOT")
+                    st.markdown(f"### {rupiah(p['price'])}")
+                    st.write(f"🎟️ {p['ballots']} hak suara per item")
+                    qty = st.number_input("Jumlah item",1,20,1,key=f"qty_{p['id']}")
+                    if st.button("Buat pesanan",key=f"order_{p['id']}",use_container_width=True):
+                        st.session_state.pending_order = make_order(email,p["id"],int(qty))
+                        st.rerun()
+        pending = st.session_state.get("pending_order")
+        if pending:
+            tr = query("SELECT * FROM trx WHERE id=?",(pending,))
+            if tr and tr[0]["status"]=="pending":
+                t=tr[0]
+                st.warning(f"Pesanan {t['id']} · {t['item']} × {t['qty']} · Total {rupiah(t['amount'])}")
+                if st.button("Simulasikan pembayaran terkonfirmasi",type="primary"):
+                    n=approve_payment(pending)
+                    st.session_state.pop("pending_order",None)
+                    st.success(f"Pembayaran demo berhasil. {n} hak suara ditambahkan.")
+                    st.rerun()
+    with t3:
+        st.subheader("Riwayat pembelian")
+        orders = pd.DataFrame(query("SELECT id AS transaksi,item,qty AS jumlah,amount AS total,status,paid_at AS dibayar FROM trx WHERE user=? ORDER BY created_at DESC",(email,)))
+        st.dataframe(orders,use_container_width=True,hide_index=True)
+        st.subheader("Riwayat voting")
+        votes = pd.DataFrame(query("""SELECT b.id AS ballot,c.name AS kandidat,c.university AS universitas,b.used_at AS waktu
+          FROM ballot b LEFT JOIN candidate c ON c.id=b.cand_id
+          WHERE b.user=? AND b.used=1 ORDER BY b.used_at DESC""",(email,)))
+        st.dataframe(votes,use_container_width=True,hide_index=True)
+    if st.button("Keluar akun"):
+        st.session_state.logged_user=""
+        go("home")
+
+def profile_page():
+    nav()
+    cid = st.session_state.get("selected_candidate")
+    rows = query("SELECT * FROM candidate WHERE id=?",(cid,))
+    if not rows:
+        go("home")
+    c=rows[0]
+    st.markdown('<div class="section-label">PROFIL PERWAKILAN</div>',unsafe_allow_html=True)
+    x1,x2=st.columns([1,2])
+    with x1:
+        image_for(c["photo"],c["university"])
+    with x2:
+        st.caption(f"KANDIDAT {c['no']:02d}")
+        st.title(c["name"])
+        st.write("🎓 "+c["university"])
+        st.subheader("Visi")
+        st.write(c["vision"])
+        st.subheader("Misi & solusi")
+        st.write(c["solution"])
+        if st.button("Login untuk memberikan suara",type="primary"):
+            go("login")
+    if st.button("← Kembali ke semua kandidat"):
+        go("home")
+
+def results_page():
+    nav()
+    st.markdown('<div class="section-label">LIVE COUNT</div>',unsafe_allow_html=True)
+    st.title("Hasil sementara")
+    df=pd.DataFrame(query("""SELECT c.name AS kandidat,c.university AS universitas,
+      COUNT(b.id) AS suara FROM candidate c LEFT JOIN ballot b
+      ON b.cand_id=c.id AND b.used=1 GROUP BY c.id ORDER BY suara DESC"""))
+    total=int(df["suara"].sum()) if not df.empty else 0
+    st.metric("Total suara tercatat",total)
+    if total:
+        st.bar_chart(df.set_index("kandidat")["suara"])
+    else:
+        st.info("Belum ada suara yang masuk.")
+    st.dataframe(df,use_container_width=True,hide_index=True)
+    st.caption("Hasil ditampilkan sebagai data prototipe dan dapat disembunyikan sampai periode voting berakhir pada implementasi final.")
+
+def admin_page():
+    st.title("Admin AjakMain")
+    if not st.session_state.admin:
+        pin=st.text_input("PIN admin",type="password")
+        if st.button("Login admin"):
+            if pin==os.environ.get("ADMIN_PIN","1234"):
+                st.session_state.admin=True
+                st.rerun()
+            else: st.error("PIN salah.")
+        st.caption("PIN default prototipe: 1234. Ganti melalui environment variable ADMIN_PIN sebelum deployment.")
+        return
+    s=settings()
+    with st.form("settings"):
+        title=st.text_input("Judul voting",s["title"])
+        start=st.date_input("Tanggal mulai",datetime.fromisoformat(s["start"]).date())
+        end=st.date_input("Tanggal selesai",datetime.fromisoformat(s["end"]).date())
+        opened=st.checkbox("Voting dibuka",s["open"]=="1")
+        if st.form_submit_button("Simpan periode"):
+            for k,v in [("title",title),("start",datetime.combine(start,time.min).isoformat(timespec="minutes")),
+                        ("end",datetime.combine(end,time(23,59)).isoformat(timespec="minutes")),("open","1" if opened else "0")]:
+                execute("UPDATE setting SET v=? WHERE k=?",(v,k))
+            st.success("Pengaturan disimpan.")
+            st.rerun()
+    st.subheader("Kandidat")
+    st.dataframe(pd.DataFrame(query("SELECT no,name,university,vision,solution FROM candidate ORDER BY no")),use_container_width=True,hide_index=True)
+    st.subheader("Produk dan ballot")
+    st.dataframe(pd.DataFrame(query("SELECT * FROM product")),use_container_width=True,hide_index=True)
+    st.subheader("Transaksi")
+    st.dataframe(pd.DataFrame(query("SELECT * FROM trx ORDER BY created_at DESC")),use_container_width=True,hide_index=True)
+    if st.button("Logout admin"):
+        st.session_state.admin=False
+        st.rerun()
+
+# Route
+page=st.session_state.page
+if page=="home": home_page()
+elif page=="login": login_page()
+elif page=="dashboard": dashboard_page()
+elif page=="profile": profile_page()
+elif page=="results": results_page()
+elif page=="admin": admin_page()
+else: home_page()
+
+with st.sidebar:
+    st.markdown("### AjakMain")
+    st.caption("Vote Campus prototype")
+    if st.button("Admin panel",use_container_width=True):
+        go("admin")
+    st.caption("Prototype build · Replace demo login and payment flow before production.")
